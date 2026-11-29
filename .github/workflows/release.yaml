@@ -76,36 +76,13 @@ jobs:
             os: macos-latest
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
+          # Builds natively on GitHub's arm runner: no cross gcc, no linker
+          # override, no apt (greengate#575).
           - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
-            packages: gcc-aarch64-linux-gnu
-            linker: aarch64-linux-gnu-gcc
+            os: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
       - run: rustup target add ${{ matrix.target }}
-      - name: Install cross-compilation packages
-        if: matrix.packages != ''
-        timeout-minutes: 12
-        run: |
-          set -uo pipefail
-          APT_OPTS="-o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15"
-          attempt() {
-            # shellcheck disable=SC2086
-            sudo apt-get $APT_OPTS update && sudo apt-get $APT_OPTS install -y ${{ matrix.packages }}
-          }
-          if timeout 300 bash -c "$(declare -f attempt); attempt"; then exit 0; fi
-          echo "::warning::the default apt mirror did not answer — falling back to archive.ubuntu.com"
-          if [ -f /etc/apt/apt-mirrors.txt ]; then
-            printf 'http://archive.ubuntu.com/ubuntu\tpriority:1\n' | sudo tee /etc/apt/apt-mirrors.txt
-          fi
-          sudo sed -i 's|azure.archive.ubuntu.com|archive.ubuntu.com|g' \
-            /etc/apt/sources.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true
-          timeout 300 bash -c "$(declare -f attempt); attempt"
-      - name: Point cargo at the cross linker
-        if: matrix.linker != ''
-        run: |
-          target_upper=$(echo "${{ matrix.target }}" | tr 'a-z-' 'A-Z_')
-          echo "CARGO_TARGET_${target_upper}_LINKER=${{ matrix.linker }}" >> "$GITHUB_ENV"
       - run: cargo build --release --locked --target ${{ matrix.target }} --bin fleet-lsp
       - name: Archive
         id: archive
@@ -119,7 +96,7 @@ jobs:
           echo "asset=dist/$name.tar.gz" >> "$GITHUB_OUTPUT"
       # The packaged artifact runs: what tests never touch.
       - name: The packaged binary runs
-        if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-apple-darwin'
+        if: matrix.target != 'x86_64-apple-darwin'
         run: |
           set -euo pipefail
           bin="dist/fleet-lsp-${{ needs.guard.outputs.version }}-${{ matrix.target }}/fleet-lsp"
