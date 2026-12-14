@@ -51,6 +51,17 @@ it is the timeout. Run both bare and check the effect (`git log --oneline
 reports the pipe's exit status, so a killed or rejected run reads as
 success.
 
+This repository runs in project mode `rnd` (decisions ADR-0094): the
+test gates (cargo-test, run-tests-js, go-test, pytest, test-selected) run
+at neither commit nor push, so the test suite named above does not run
+before the push unless it is declared under another name; every other
+gate runs as declared, clippy, go-vet and pyright included. Each stage
+names the gates it drops once, in a `skipped by mode rnd` line. A pull
+request's CI only verifies the push gate's signed attestation of its
+head and posts the status `greensummit/push-gate`, which is its green;
+the full suite runs on each merge to main, and a red main is fixed
+forward. Run the tests your change needs yourself before pushing.
+
 Never bypass with `--no-verify`. To change enforcement, downgrade it
 intentionally instead:
 
