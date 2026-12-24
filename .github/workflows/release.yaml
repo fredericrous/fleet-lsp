@@ -64,16 +64,16 @@ jobs:
     name: ${{ matrix.target }}
     needs: guard
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         # Exactly the four url/sha pairs the tap formula carries.
         include:
           - target: aarch64-apple-darwin
-            os: macos-latest
+            os: macos-15-intel
           - target: x86_64-apple-darwin
-            os: macos-latest
+            os: macos-15-intel
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
           # Builds natively on GitHub's arm runner: no cross gcc, no linker
@@ -96,12 +96,21 @@ jobs:
           echo "asset=dist/$name.tar.gz" >> "$GITHUB_OUTPUT"
       # The packaged artifact runs: what tests never touch.
       - name: The packaged binary runs
-        if: matrix.target != 'x86_64-apple-darwin'
+        if: matrix.target != 'aarch64-apple-darwin'
         run: |
           set -euo pipefail
           bin="dist/fleet-lsp-${{ needs.guard.outputs.version }}-${{ matrix.target }}/fleet-lsp"
           "$bin" --help | grep -q 'serve'
           "$bin" --version | grep -qx "fleet-lsp ${{ needs.guard.outputs.version }}"
+      # The Intel runner cannot execute it. Apple Silicon refuses a binary with
+      # no valid signature, so check what can be checked here.
+      - name: The arm64 macOS binary is signed for Apple Silicon
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/fleet-lsp"
+          [ "$(lipo -archs "$bin")" = arm64 ]
+          codesign --verify --verbose "$bin"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}
@@ -230,7 +239,7 @@ jobs:
     name: brew can install what was published
     needs: [guard, publish-tap]
     if: github.ref_type == 'tag' && vars.PUBLISH_TAP == 'true'
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 20
     env:
       VERSION: ${{ needs.guard.outputs.version }}
