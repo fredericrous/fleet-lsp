@@ -8,9 +8,148 @@ permissions:
   contents: read
 
 jobs:
+  # The project mode (decisions ADR-0094, ADR-0111), from greengate's
+  # templates/ci/github/rust.yaml: an `rnd` pull request runs this job alone,
+  # which posts greensummit/push-gate, its green. Main runs every other job and
+  # posts greensummit/main-tests. `greengate ci-snippets` keeps the marked
+  # blocks in step.
+  mode:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      statuses: write # greensummit/push-gate
+    outputs:
+      mode: ${{ steps.mode.outputs.mode }}
+      full: ${{ steps.mode.outputs.full }}
+    steps:
+      # The head, not GitHub's merge preview: the push gate signed the head.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      # A pull request is `rnd` only when its base branch AND its head say so,
+      # so a pull request that switches the mode is judged in `maintenance`.
+      - id: mode
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          DEFERRED_TO_MAIN: "check-no-deps, check-plugin, cargo fmt, cargo clippy, cargo test (Linux and macOS), msrv"
+        run: |
+          set -euo pipefail
+          # >>> greengate project mode (keep every copy identical)
+          gg_mode_read() {
+            local f t n
+            GG_MODE=maintenance
+            GG_KIND=absent
+            GG_CAUSE="no greengate.conf"
+            for f in greengate.conf amont.conf; do
+              if git cat-file -e "$1:$f" 2>/dev/null; then
+                if ! t=$(git show "$1:$f"); then
+                  GG_KIND=show-failed
+                  GG_CAUSE="git show $1:$f failed"
+                  return 0
+                fi
+                n=$(printf '%s\n' "$t" | tr -d '\r' | awk '{$1=$1} tolower($0) ~ /^set mode/ {print tolower($0)}')
+                case "$n" in
+                  "") GG_MODE=rnd; GG_KIND=default; GG_CAUSE="no set mode line in $f" ;;
+                  "set mode rnd") GG_MODE=rnd; GG_KIND=rnd; GG_CAUSE="$f declares rnd" ;;
+                  "set mode maintenance") GG_KIND=maintenance; GG_CAUSE="$f declares maintenance" ;;
+                  *) GG_KIND=invalid; GG_CAUSE="$f has an unknown or repeated set mode line" ;;
+                esac
+                return 0
+              fi
+            done
+          }
+          gg_mode() {
+            gg_mode_read "$1"
+            echo "$GG_MODE"
+            echo "gg_mode: $GG_CAUSE" >&2
+          }
+          # <<< greengate project mode
+          # >>> greengate pull-request mode (keep every copy identical)
+          gg_mode_read HEAD
+          mode=$GG_MODE
+          why="greengate.conf of this commit"
+          case "$GG_KIND" in
+            default) why="$GG_CAUSE, the default" ;;
+            invalid | show-failed) why=$GG_CAUSE ;;
+          esac
+          base_why=""
+          if [ "$EVENT" = pull_request ]; then
+            # A base that cannot be fetched is judged in maintenance too, and
+            # says so: it is not a base that does not declare rnd. git's own
+            # error stays on the log.
+            if git fetch -q --no-tags --depth=1 origin "refs/heads/$BASE_REF"; then
+              gg_mode_read FETCH_HEAD
+              base=$GG_MODE
+              case "$GG_KIND" in
+                absent) base_why="base has no greengate.conf" ;;
+                maintenance) base_why="base declares maintenance" ;;
+                invalid) base_why="base greengate.conf has an unknown or repeated set mode line" ;;
+                show-failed) base_why="base mode could not be read ($GG_CAUSE)" ;;
+              esac
+            else
+              base=maintenance
+              base_why="base branch $BASE_REF could not be fetched"
+            fi
+            if [ "$mode" = rnd ] && [ "$base" != rnd ]; then
+              mode=maintenance
+              why=$base_why
+            fi
+          fi
+          full=true
+          if [ "$mode" = rnd ] && [ "$EVENT" = pull_request ]; then full=false; fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "full=$full" >> "$GITHUB_OUTPUT"
+          echo "mode: $mode ($why)" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          if [ "$full" = false ]; then
+            # ci.a-deferred-job-says-so: what this pull request leaves to main.
+            echo "deferred to main: ${DEFERRED_TO_MAIN:-every job but this one}" \
+              | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          fi
+          # <<< greengate pull-request mode
+      - id: pushgate
+        if: steps.mode.outputs.full == 'false'
+        uses: greenharness/greensummit@9a54c1db68fc641e123f91fbb98a715bba5474ab # v2.0.0
+        with:
+          platform: any # the push gate ran on the laptop; any platform proves it ran
+      - name: greensummit/push-gate
+        if: steps.mode.outputs.full == 'false'
+        shell: bash
+        env:
+          GATES: ${{ steps.pushgate.outputs.gates }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          # amont signs the note only once every pre-push block gate passed on
+          # this tree, so one verified gate means the whole push gate ran.
+          if [ -n "$GATES" ] && [ "$GATES" != "[]" ]; then
+            state=success desc="push gate verified on this tree"
+          else
+            state=failure desc="no push-gate attestation for this tree: run greengate land, then push again"
+          fi
+          body=$(printf '{"state":"%s","context":"greensummit/push-gate","description":"%s","target_url":"%s"}' \
+            "$state" "$desc" "$RUN_URL")
+          api="${GITHUB_API_URL:-$GITHUB_SERVER_URL/api/v1}"
+          # The token rides curl's config on stdin, not argv.
+          code=$(printf 'header = "Authorization: token %s"\n' "$TOKEN" | curl -K - -sS --connect-timeout 10 --max-time 30 --retry 3 -o status.out -w '%{http_code}' -X POST \
+            -H "Content-Type: application/json" \
+            -d "$body" "$api/repos/$GITHUB_REPOSITORY/statuses/$SHA")
+          case "$code" in
+            2*) echo "greensummit/push-gate: $state on ${SHA:0:7}" ;;
+            *) echo "::error::posting greensummit/push-gate failed: HTTP $code"; cat status.out >&2; exit 1 ;;
+          esac
+          echo "$desc" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          [ "$state" = success ]
+
   deps:
     # First, and on its own: the no-dependency rule is the one that is easiest
     # to break by accident and cheapest to check.
+    needs: mode
+    if: needs.mode.outputs.full == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -20,6 +159,8 @@ jobs:
   rust:
     # Both platforms the tap ships: the relay is pipes, threads and child
     # processes, where macOS and Linux differ in the details that bite.
+    needs: mode
+    if: needs.mode.outputs.full == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -34,10 +175,41 @@ jobs:
           cache: false
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      - if: ${{ needs.mode.outputs.mode != 'rnd' }}
+        run: cargo test
+      # rnd: the only run of this suite, so no attestation skips it; every
+      # failure, in a log that main-tests reads. It runs after a red step above,
+      # so the status names the red tests too.
+      - id: suite
+        if: ${{ !cancelled() && needs.mode.outputs.mode == 'rnd' }}
+        shell: bash
+        env:
+          CARGO_TERM_COLOR: never
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/main-tests"
+          cargo test --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/main-tests/test.log"
+      - name: this leg's report, for main-tests
+        if: ${{ always() && needs.mode.outputs.mode == 'rnd' }}
+        shell: bash
+        env:
+          TESTS: ${{ steps.suite.outcome }}
+          JOB: ${{ job.status }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/main-tests"
+          printf 'tests=%s\njob=%s\n' "$TESTS" "$JOB" > "$RUNNER_TEMP/main-tests/result"
+      - if: ${{ always() && needs.mode.outputs.mode == 'rnd' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: main-tests-rust-${{ matrix.os }}
+          path: ${{ runner.temp }}/main-tests
+          overwrite: true # a re-run of this leg replaces its report
+          retention-days: 7
 
   msrv:
     # A `rust-version` nobody compiles against is a comment with syntax.
+    needs: mode
+    if: needs.mode.outputs.full == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -46,3 +218,22 @@ jobs:
         run: echo "v=$(grep '^rust-version' Cargo.toml | head -1 | cut -d'"' -f2)" >> "$GITHUB_OUTPUT"
       - run: rustup toolchain install ${{ steps.msrv.outputs.v }} --profile minimal
       - run: cargo +${{ steps.msrv.outputs.v }} build
+
+  # The one status a merging agent reads after a push to main: which tests are
+  # red, on which leg, and since when. Posted whatever happened above, a failed
+  # `mode` included. The rules are in relais, .github/actions/main-tests.
+  main-tests:
+    needs: [mode, deps, rust, msrv]
+    if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.mode.outputs.mode != 'maintenance' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      statuses: write # greensummit/main-tests
+    steps:
+      - uses: fredericrous/relais/.github/actions/main-tests@1d7f0fc4814d81a116738917d61e7e4d0089875d # relais main, 2026-12-26
+        with:
+          jobs: ${{ toJSON(needs) }}
+          legs: |
+            rust-ubuntu-latest
+            rust-macos-15-intel
