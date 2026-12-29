@@ -231,7 +231,7 @@ jobs:
       contents: read
       statuses: write # greensummit/main-tests
     steps:
-      - uses: fredericrous/relais/.github/actions/main-tests@1d7f0fc4814d81a116738917d61e7e4d0089875d # relais main, 2026-12-26
+      - uses: greenharness/greenlift/.github/actions/main-tests@1d7f0fc4814d81a116738917d61e7e4d0089875d # greenlift main, 2026-12-26
         with:
           jobs: ${{ toJSON(needs) }}
           legs: |
